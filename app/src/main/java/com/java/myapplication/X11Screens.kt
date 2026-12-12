@@ -136,7 +136,22 @@ fun TerminalSettingsPage() {
                 SliderSetting("显示缩放", "displayScale", 30f, 300f, 100f, prefs)
             }
             if (availability.showExactResolution) {
-                ChoiceSetting("精确分辨率", "displayResolutionExact", listOf("1280×720" to "1280x720", "1280×800" to "1280x800", "1280×1024" to "1280x1024", "1600×900" to "1600x900", "1920×1080" to "1920x1080", "1920×1200" to "1920x1200"), prefs)
+                ChoiceSetting(
+                    "精确分辨率",
+                    "displayResolutionExact",
+                    listOf(
+                        "1280×720" to "1280x720",
+                        "1280×800" to "1280x800",
+                        "1280×1024" to "1280x1024",
+                        "1600×720 (20:9)" to "1600x720",
+                        "1600×900" to "1600x900",
+                        "1920×1080" to "1920x1080",
+                        "1920×1200" to "1920x1200",
+                        "2000×900 (20:9 推荐)" to "2000x900",
+                        "2800×1260 (vivo S18 原生)" to "2800x1260",
+                    ),
+                    prefs,
+                )
             }
             if (availability.showCustomResolution) {
                 TextSetting("自定义分辨率", "displayResolutionCustom", "1280x800", prefs)

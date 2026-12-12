@@ -92,4 +92,19 @@ class DeviceGpuProbeTest {
         assertTrue(DeviceGpuProbe.isUsableKgslDevice(File("/dev/null")))
         assertTrue(DeviceGpuProbe.isUsableMaliDevice(File("/dev/null")))
     }
+
+    @Test fun vivoS18Sm7550IdentitySelectsQualcommZinkAndInfersAdreno720() {
+        assertEquals(
+            GpuRenderMode.ZINK,
+            DeviceGpuProbe.select("qcom crow sm7550-ab", hasKgslDevice = true, hasDriverStack = true),
+        )
+        assertEquals(
+            "Adreno720",
+            DeviceGpuProbe.inferAdrenoModel("qcom crow SM7550-AB", deviceModel = "V2323A"),
+        )
+        assertEquals(
+            "Adreno720",
+            DeviceGpuProbe.inferAdrenoModel("", deviceModel = "V2323A"),
+        )
+    }
 }

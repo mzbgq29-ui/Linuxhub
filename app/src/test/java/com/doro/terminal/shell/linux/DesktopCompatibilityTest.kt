@@ -164,6 +164,7 @@ class DesktopCompatibilityTest {
         val profile = GpuRuntimeEnvironment.profileScript()
         assertTrue(profile.contains("case \"\$(cat /etc/doro-gpu-mode 2>/dev/null || true)\" in"))
         assertTrue(profile.contains("export DORO_GPU_RUNTIME=1 doro_gpu_mode=panvk"))
+        assertTrue(profile.contains("export DORO_GPU_RUNTIME=1 doro_gpu_mode=zink doro_gpu_capability=kgsl"))
         assertTrue(profile.contains("VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/husk_panvk_guest.json"))
         assertTrue(profile.contains("export GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1"))
         assertFalse(profile.contains("GALLIUM_DRIVER=kgsl"))

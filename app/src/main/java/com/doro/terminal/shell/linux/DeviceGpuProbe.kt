@@ -40,7 +40,9 @@ internal object DeviceGpuProbe {
     private const val MALI_DEVICE = "/dev/mali0"
     private const val KGSL_DRI = "usr/lib/aarch64-linux-gnu/dri/kgsl_dri.so"
     private const val TURNIP_DRIVER = "usr/lib/aarch64-linux-gnu/libvulkan_freedreno.so"
+    private const val TURNIP_HUSK_ICD = "usr/share/vulkan/icd.d/husk_turnip_guest.json"
     private const val TURNIP_ICD = "usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    private const val TURNIP_FALLBACK_ICD = "usr/share/vulkan/icd.d/freedreno_icd.json"
 
     internal const val PANVK_ICD =
         "usr/share/vulkan/icd.d/husk_panvk_guest.json"
@@ -85,8 +87,11 @@ internal object DeviceGpuProbe {
 
     fun detect(rootfsDir: File): GpuRenderMode {
         val identity = hardwareIdentity()
-        val driverStack = listOf(KGSL_DRI, TURNIP_DRIVER, TURNIP_ICD)
-            .all { File(rootfsDir, it).isFile }
+        val hasTurnipIcd = listOf(TURNIP_HUSK_ICD, TURNIP_ICD, TURNIP_FALLBACK_ICD)
+            .any { File(rootfsDir, it).isFile }
+        val driverStack = File(rootfsDir, KGSL_DRI).isFile &&
+            File(rootfsDir, TURNIP_DRIVER).isFile &&
+            hasTurnipIcd
         // Device nodes are character devices, so File.isFile() cannot be used.
         val kgslDevice = isUsableKgslDevice(File(KGSL_DEVICE))
         val maliDevice = isUsableMaliDevice(File(MALI_DEVICE))
@@ -107,7 +112,9 @@ internal object DeviceGpuProbe {
         add(readProperty("ro.hardware.vulkan"))
         add(readProperty("ro.soc.manufacturer"))
         add(readProperty("ro.soc.model"))
+        add(readProperty("ro.board.platform"))
         add(Build.HARDWARE)
+        add(Build.BOARD)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             add(Build.SOC_MANUFACTURER)
             add(Build.SOC_MODEL)
@@ -128,10 +135,30 @@ internal object DeviceGpuProbe {
     internal fun isUsableMaliDevice(file: File): Boolean =
         file.exists() && file.canRead() && file.canWrite()
 
-    private fun isQualcomm(identity: String): Boolean =
+    internal fun isQualcommIdentity(identity: String): Boolean =
         identity.contains("adreno", ignoreCase = true) ||
             identity.contains("qualcomm", ignoreCase = true) ||
-            identity.contains("qti", ignoreCase = true)
+            identity.contains("qti", ignoreCase = true) ||
+            identity.contains("qcom", ignoreCase = true) ||
+            identity.contains("sm7550", ignoreCase = true) ||
+            identity.contains("crow", ignoreCase = true)
+
+    /**
+     * Fallback GPU model inference when `/sys/class/kgsl/kgsl-3d0/gpu_model` is
+     * unreadable under vendor SELinux (e.g., vivo OriginOS untrusted_app).
+     */
+    internal fun inferAdrenoModel(identity: String, deviceModel: String = Build.MODEL.orEmpty()): String {
+        val normalized = "$identity $deviceModel".lowercase().filter { it.isLetterOrDigit() }
+        return when {
+            normalized.contains("sm7550") ||
+                normalized.contains("crow") ||
+                normalized.contains("v2323a") ||
+                normalized.contains("vivos18") -> "Adreno720"
+            else -> ""
+        }
+    }
+
+    private fun isQualcomm(identity: String): Boolean = isQualcommIdentity(identity)
 
     private fun isMali(identity: String): Boolean =
         identity.contains("mali", ignoreCase = true)

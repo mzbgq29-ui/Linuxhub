@@ -8,6 +8,7 @@ class DesktopSizePolicyTest {
     @Test
     fun phoneLandscapeDesktopIsUnchanged() {
         assertEquals(2400 to 1080, DesktopSizePolicy.fit(2400, 1080))
+        assertEquals(2800 to 1260, DesktopSizePolicy.fit(2800, 1260))
         assertEquals(1280 to 1024, DesktopSizePolicy.fit(1280, 1024))
         assertEquals(1920 to 1080, DesktopSizePolicy.fit(1920, 1080))
     }

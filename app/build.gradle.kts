@@ -59,6 +59,14 @@ android {
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")
                 keyPassword = props.getProperty("keyPassword")
+            } else {
+                val envStore = System.getenv("LINUXHUB_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+                if (envStore != null && File(envStore).isFile) {
+                    storeFile = File(envStore)
+                    storePassword = System.getenv("LINUXHUB_KEYSTORE_PASSWORD") ?: ""
+                    keyAlias = System.getenv("LINUXHUB_KEY_ALIAS") ?: ""
+                    keyPassword = System.getenv("LINUXHUB_KEY_PASSWORD") ?: ""
+                }
             }
         }
     }
@@ -129,11 +137,15 @@ android {
     }
 }
 
-// Force use of ARM64 binaries for AAPT2 in Proot environment
-configurations.all {
-    resolutionStrategy.eachDependency {
-        if (requested.group == "com.android.tools.build" && requested.name == "aapt2") {
-            useTarget("com.android.tools.build:aapt2:${'$'}{requested.version}:linux-aarch64")
+// Force use of ARM64 binaries for AAPT2 only when building on a Linux ARM64 host (e.g. Proot/Termux).
+val hostOs = System.getProperty("os.name")?.lowercase().orEmpty()
+val hostArch = System.getProperty("os.arch")?.lowercase().orEmpty()
+if (hostOs.contains("linux") && (hostArch == "aarch64" || hostArch == "arm64")) {
+    configurations.all {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "com.android.tools.build" && requested.name == "aapt2") {
+                useTarget("com.android.tools.build:aapt2:${'$'}{requested.version}:linux-aarch64")
+            }
         }
     }
 }

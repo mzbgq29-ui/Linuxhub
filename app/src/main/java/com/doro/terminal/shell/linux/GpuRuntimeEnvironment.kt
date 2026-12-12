@@ -69,6 +69,13 @@ internal object GpuRuntimeEnvironment {
             "MESA_SHADER_CACHE_DISABLE=false MESA_SHADER_CACHE_MAX_SIZE=512M\n" +
             "    return 0\n" +
             "    ;;\n" +
+            "  zink|kgsl)\n" +
+            "    unset LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT LIBGL_DRI3_DISABLE ZINK_DESCRIPTORS\n" +
+            "    export DORO_GPU_RUNTIME=1 doro_gpu_mode=zink doro_gpu_capability=kgsl " +
+            "MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink " +
+            "GSK_RENDERER=cairo MESA_SHADER_CACHE_MAX_SIZE=512M\n" +
+            "    return 0\n" +
+            "    ;;\n" +
             "esac\n" +
             legacySoftwareExports().trimEnd().replace("; ", "\n").replace(";", "") + "\n"
 

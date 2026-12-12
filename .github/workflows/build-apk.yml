@@ -1,0 +1,157 @@
+name: Build LinuxHub APK (vivo S18)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish"
+        required: false
+        default: "myth-zeus-vivo-s18"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Free disk space for 1.86 GB offline rootfs APK build
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk \
+            /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install required Android SDK / NDK / CMake components
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;29.0.14206865" \
+            "cmake;3.22.1"
+          "$SDKMANAGER" --install "platforms;android-37" || \
+            "$SDKMANAGER" --channel=1 --install "platforms;android-37" || \
+            "$SDKMANAGER" --channel=3 --install "platforms;android-37"
+
+      - name: Hydrate gitignored offline assets from upstream Myth-Zeus APK
+        run: |
+          set -euo pipefail
+          UPSTREAM_URL="https://github.com/xishanp/Linuxhub/releases/download/myth-zeus/LinuxHub-Myth-Zeus.apk"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/upstream-myth-zeus.apk "$UPSTREAM_URL"
+          mkdir -p app/src/main/assets/offline/claude
+          unzip -p /tmp/upstream-myth-zeus.apk assets/offline/rootfs-gnome-arm64.bin \
+            > app/src/main/assets/offline/rootfs-gnome-arm64.bin
+          unzip -p /tmp/upstream-myth-zeus.apk assets/offline/claude/claude-code-linux-arm64-2.1.332.tgz \
+            > app/src/main/assets/offline/claude/claude-code-linux-arm64-2.1.332.tgz
+          rm -f /tmp/upstream-myth-zeus.apk
+          echo "97f33d31956ec66851016a09e0f70a586bfa02b3044e899ff0c95ef83e5b5758  app/src/main/assets/offline/rootfs-gnome-arm64.bin" | sha256sum -c -
+          echo "171a15f1192f411094f606a6602d11617e20d69984733ded2a79e85d9f5cc236  app/src/main/assets/offline/claude/claude-code-linux-arm64-2.1.332.tgz" | sha256sum -c -
+          df -h
+
+      - name: Prepare APK signing keystore
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="/tmp/linuxhub-vivo-s18.jks"
+          if [ -n "${{ secrets.LINUXHUB_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.LINUXHUB_KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_PATH"
+            echo "LINUXHUB_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "LINUXHUB_KEYSTORE_PASSWORD=${{ secrets.LINUXHUB_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "LINUXHUB_KEY_ALIAS=${{ secrets.LINUXHUB_KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "LINUXHUB_KEY_PASSWORD=${{ secrets.LINUXHUB_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias linuxhub-vivo-s18 \
+              -storepass linuxhub-vivo-s18 \
+              -keypass linuxhub-vivo-s18 \
+              -dname "CN=LinuxHub vivo S18, OU=Community, O=LinuxHub, L=CN, S=CN, C=CN"
+            echo "LINUXHUB_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "LINUXHUB_KEYSTORE_PASSWORD=linuxhub-vivo-s18" >> "$GITHUB_ENV"
+            echo "LINUXHUB_KEY_ALIAS=linuxhub-vivo-s18" >> "$GITHUB_ENV"
+            echo "LINUXHUB_KEY_PASSWORD=linuxhub-vivo-s18" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run unit tests (including vivo S18 GPU/display & asset digest checks)
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Assemble Release APK
+        run: |
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Verify APK signature and generate SHA-256
+        run: |
+          set -euo pipefail
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="LinuxHub-Myth-Zeus-vivo-S18.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose "$APK_OUT"
+          sha256sum "$APK_OUT" > "${APK_OUT}.sha256"
+          cat "${APK_OUT}.sha256"
+          ls -lh "$APK_OUT"
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'myth-zeus-vivo-s18' }}
+        run: |
+          set -euo pipefail
+          SHA="$(awk '{print $1}' LinuxHub-Myth-Zeus-vivo-S18.apk.sha256)"
+          SIZE="$(stat -c%s LinuxHub-Myth-Zeus-vivo-S18.apk)"
+          cat > /tmp/release-notes.md <<'EOF'
+          ## LinuxHub 2.0 · Myth-Zeus (vivo S18 适配版)
+
+          基于上游 [xishanp/Linuxhub](https://github.com/xishanp/Linuxhub) 构建，针对 **vivo S18（V2323A / 第三代骁龙 7 SM7550-AB / Adreno 720 / 2800×1260 120Hz / OriginOS）** 做了专项适配：
+
+          - **高通 SM7550 / Adreno 720 识别增强**：补充 `ro.board.platform`（`crow`）、`qcom`、`sm7550` 识别，修复部分 OriginOS 策略下无法读取 `/sys/class/kgsl/kgsl-3d0/gpu_model` 时的机型回退（自动识别为 `Adreno720`）。
+          - **Adreno 720 (FD720) Turnip 稳定性补丁**：在芯片补丁表中为 `Adreno720` / `FD720` 默认写入 `!TU_DEBUG=sysmem`，避免 Zink → Turnip 在 Adreno 720 上因 GMEM 平铺路径导致的闪屏、花块与崩溃（仍可通过 `/etc/husk/gpu-env.extra` 覆盖）。
+          - **修复高通交互式终端回退软渲染**：在 `/etc/profile.d/doro-gpu.sh` 中补齐 `zink|kgsl` 分支，终端直接启动图形程序同样继承 Adreno 硬件加速。
+          - **新增 vivo S18 20:9 精确分辨率预设**：设置页新增 `2800×1260 (vivo S18 原生)`、`2000×900 (20:9 推荐)`、`1600×720 (20:9)`。
+
+          ### 校验信息
+          - 文件：`LinuxHub-Myth-Zeus-vivo-S18.apk`
+          - 大小：`__SIZE__` bytes
+          - SHA-256：`__SHA__`
+          - 架构：ARM64 (`arm64-v8a`)，APK Signature Scheme v2 + v3
+
+          > 注意：本包由 GitHub Actions 独立签名，如手机此前安装过上游 `com.linuxhub.myth`，请先备份并卸载旧包再安装。安装后建议在 OriginOS 电池管理中将 LinuxHub 设为「允许高耗电 / 不限制后台」。
+          EOF
+          sed -i "s/__SIZE__/${SIZE}/g; s/__SHA__/${SHA}/g" /tmp/release-notes.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --title "LinuxHub 2.0 · Myth-Zeus (vivo S18 适配版)" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$RELEASE_TAG" --title "LinuxHub 2.0 · Myth-Zeus (vivo S18 适配版)" --notes-file /tmp/release-notes.md
+          fi
+          gh release upload "$RELEASE_TAG" \
+            LinuxHub-Myth-Zeus-vivo-S18.apk \
+            LinuxHub-Myth-Zeus-vivo-S18.apk.sha256 \
+            --clobber

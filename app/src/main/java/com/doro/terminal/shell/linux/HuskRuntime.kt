@@ -356,8 +356,7 @@ class HuskRuntime(
         val identity = DeviceGpuProbe.hardwareIdentity()
         val identityMali = identity.contains("mali", true) ||
             identity.contains("mediatek", true) || identity.contains("mtk", true)
-        val identityQcom = identity.contains("adreno", true) ||
-            identity.contains("qualcomm", true) || identity.contains("qti", true)
+        val identityQcom = DeviceGpuProbe.isQualcommIdentity(identity)
         val maliNode = File("/dev/mali0").exists()
         val kgslNode = File("/dev/kgsl-3d0").exists()
         val preferMali = when {
@@ -499,6 +498,9 @@ class HuskRuntime(
             .ifBlank {
                 runCatching { File(rootfsDir, "etc/husk/gpu-model").readText().trim() }.getOrDefault("")
             }
+            .ifBlank {
+                DeviceGpuProbe.inferAdrenoModel(DeviceGpuProbe.hardwareIdentity())
+            }
 
     /** `Adreno825` / `Adreno (TM) 825` / `adreno-825` 都归到 `adreno825`。 */
     private fun normalizeGpuModel(model: String): String =
@@ -509,7 +511,7 @@ class HuskRuntime(
      * 也不要写进 `gpu-env.extra`（那个文件对所有设备生效）。
      * 与 runtime/crates/gpu-env 的 `CHIP_PATCHES` 保持一致。
      */
-    private fun chipPatchLines(gpuModel: String): List<String> {
+    internal fun chipPatchLines(gpuModel: String): List<String> {
         val model = normalizeGpuModel(gpuModel)
         if (model.isBlank()) return emptyList()
         val out = mutableListOf<String>()
@@ -517,6 +519,10 @@ class HuskRuntime(
         // 下最左 ~65px 会出现整屏高的半透明脏柱 + 圆角黑块，把 dock 整列挡住；
         // 关掉 GMEM 平铺（sysmem）后症状完全消失。代价是失去 GMEM 加速，故只对 825 生效。
         if (model.contains("adreno825")) out += "!TU_DEBUG=sysmem"
+        // vivo S18（第三代骁龙 7 / SM7550-AB / Adreno 720 / FD720）：
+        // Turnip 在 Adreno 720 上的 GMEM 平铺路径容易出现闪屏、花块或崩溃，
+        // 切到 sysmem 渲染路径可保证 GNOME 46 + Zink -> Turnip 稳定上屏。
+        if (model.contains("adreno720") || model.contains("fd720")) out += "!TU_DEBUG=sysmem"
         // 落盘型号，方便 guest 侧脚本/诊断查（runtime 的 gpu-env crate 也读这个文件）
         runCatching {
             File(rootfsDir, "etc/husk/gpu-model").apply { parentFile?.mkdirs() }
