@@ -898,14 +898,18 @@ fun X11DesktopPage(autoStartDesktop: Boolean, onBack: () -> Unit) {
                                         var attachedW = 0
                                         var attachedH = 0
                                         var attachedPortrait: Boolean? = null
+                                        var orientationWaitAttempts = 0
                                         val restarting = java.util.concurrent.atomic.AtomicBoolean(false)
+                                        val surfaceOpMutex = kotlinx.coroutines.sync.Mutex()
                                         fun attachNow() {
                                             val holder = view.holder
+                                            val viewW = view.width
+                                            val viewH = view.height
                                             android.util.Log.i(
                                                 "LinuxHubWDAttach",
-                                                "attachNow valid=${holder.surface.isValid} view=${view.width}x${view.height} attached=${view.isAttachedToWindow}",
+                                                "attachNow valid=${holder.surface.isValid} view=${viewW}x${viewH} attached=${view.isAttachedToWindow}",
                                             )
-                                            if (!holder.surface.isValid) {
+                                            if (!holder.surface.isValid || viewW <= 0 || viewH <= 0) {
                                                 // SurfaceView 在首次 layout / 权限弹窗恢复后，
                                                 // surfaceCreated 可能早于我们注册回调。轮询到
                                                 // Surface 真正有效为止，避免画面永远不 attach。
@@ -914,10 +918,21 @@ fun X11DesktopPage(autoStartDesktop: Boolean, onBack: () -> Unit) {
                                                 }
                                                 return
                                             }
-                                            // 同一个 Surface 只是**尺寸变了**（转屏、全屏、
-                                            // 系统栏）也必须再走一次：原生侧会更新目标矩形
-                                            // 把缓冲拉伸铺满；跳过就等于竖屏只出上半屏。
-                                            val portrait = view.width < view.height
+                                            // 启动强制横屏/竖屏时，等系统旋转动画落地再做首次 attach，
+                                            // 避免先按竖屏挂起桌面，100ms 后旋转完成又立刻杀掉 GNOME 重启。
+                                            val forcedOrientation = prefs.getString("forceOrientation", "landscape")
+                                            val waitingForRotation = attachedSurface == null && (
+                                                (forcedOrientation == "landscape" && viewW < viewH) ||
+                                                    (forcedOrientation == "portrait" && viewW > viewH)
+                                                )
+                                            if (waitingForRotation && orientationWaitAttempts < 25) {
+                                                orientationWaitAttempts++
+                                                if (view.isAttachedToWindow) {
+                                                    view.postDelayed({ attachNow() }, 60)
+                                                }
+                                                return
+                                            }
+                                            val portrait = viewW < viewH
                                             val flipped = attachedPortrait != null && attachedPortrait != portrait
                                             if (flipped && !restarting.get()) {
                                                 // 桌面缓冲尺寸在会话启动那一刻就固定了（协议里
@@ -925,39 +940,55 @@ fun X11DesktopPage(autoStartDesktop: Boolean, onBack: () -> Unit) {
                                                 // X11 是 RandR 热改尺寸，WD 做不到，所以转屏 = 重开会话。
                                                 restarting.set(true)
                                                 attachedPortrait = portrait
-                                                transport.detachSurface()
                                                 attachedSurface = null
                                                 desktopScope.launch(Dispatchers.IO) {
-                                                    runCatching {
-                                                        com.doro.terminal.shell.desktop.LinuxHubDesktopSession.stop(ctx)
-                                                        com.doro.terminal.shell.desktop.LinuxHubDesktopSession.start(ctx)
+                                                    surfaceOpMutex.lock()
+                                                    try {
+                                                        runCatching { transport.detachSurface() }
+                                                        runCatching {
+                                                            com.doro.terminal.shell.desktop.LinuxHubDesktopSession.stop(ctx)
+                                                            com.doro.terminal.shell.desktop.LinuxHubDesktopSession.start(ctx)
+                                                        }
+                                                    } finally {
+                                                        surfaceOpMutex.unlock()
+                                                        restarting.set(false)
                                                     }
-                                                    restarting.set(false)
                                                     withContext(Dispatchers.Main) { attachNow() }
                                                 }
                                                 return
                                             }
                                             val same = attachedSurface === holder.surface &&
-                                                attachedW == view.width && attachedH == view.height
+                                                attachedW == viewW && attachedH == viewH
                                             if (same) return
-                                            val attached = transport.attachSurface(holder.surface, view.width, view.height, dpi)
-                                            android.util.Log.i("LinuxHubWDAttach", "attachSurface returned=${transport.state.name}")
-                                            if (transport.state == X11State.RUNNING_ATTACHED) {
-                                                attachedSurface = holder.surface
-                                                attachedW = view.width
-                                                attachedH = view.height
-                                                attachedPortrait = portrait
-                                            } else {
-                                                // 失败不能把 Surface 记成已附加，否则后续
-                                                // surfaceChanged/layout 回调会被 same 分支吞掉。
-                                                attachedSurface = null
-                                                attachedW = 0
-                                                attachedH = 0
-                                                if (view.isAttachedToWindow) {
-                                                    view.postDelayed({ attachNow() }, 100)
+                                            val targetSurface = holder.surface
+                                            // 避免在主线程调用可能 pthread_join 的 native attachSurface（防止 ANR / 闪退）。
+                                            desktopScope.launch(Dispatchers.IO) {
+                                                surfaceOpMutex.lock()
+                                                try {
+                                                    if (!targetSurface.isValid) return@launch
+                                                    transport.attachSurface(targetSurface, viewW, viewH, dpi)
+                                                } finally {
+                                                    surfaceOpMutex.unlock()
+                                                }
+                                                val newState = transport.state
+                                                withContext(Dispatchers.Main) {
+                                                    android.util.Log.i("LinuxHubWDAttach", "attachSurface returned=${newState.name}")
+                                                    if (newState == X11State.RUNNING_ATTACHED) {
+                                                        attachedSurface = targetSurface
+                                                        attachedW = viewW
+                                                        attachedH = viewH
+                                                        attachedPortrait = portrait
+                                                    } else {
+                                                        attachedSurface = null
+                                                        attachedW = 0
+                                                        attachedH = 0
+                                                        if (view.isAttachedToWindow) {
+                                                            view.postDelayed({ attachNow() }, 100)
+                                                        }
+                                                    }
+                                                    lorieView = view
                                                 }
                                             }
-                                            lorieView = view
                                         }
                                         (runtime as? com.doro.terminal.shell.wd.WdRuntime)?.let { wd ->
                                             // 照上游 MainActivity.java:196-205 —— touch / hover /
@@ -996,7 +1027,14 @@ fun X11DesktopPage(autoStartDesktop: Boolean, onBack: () -> Unit) {
                                                 attachedSurface = null
                                                 attachedW = 0
                                                 attachedH = 0
-                                                transport.detachSurface()
+                                                desktopScope.launch(Dispatchers.IO) {
+                                                    surfaceOpMutex.lock()
+                                                    try {
+                                                        runCatching { transport.detachSurface() }
+                                                    } finally {
+                                                        surfaceOpMutex.unlock()
+                                                    }
+                                                }
                                             } else {
                                                 attachNow()
                                             }

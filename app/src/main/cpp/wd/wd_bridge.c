@@ -135,6 +135,7 @@ struct session {
     struct buf_info infos[MAX_COLLECT_BUFS];
     int buf_count;
     struct anw_api anw;
+    int anw_ready;
 
     /* ---- 远程呈现：宿主自有的线性 AHardwareBuffer 环 + EGL blit ----
      * 这块和上面的本地环互不影响：本地环来自 SurfaceView 的 BufferQueue，
@@ -170,6 +171,8 @@ struct session {
 
 static struct session g;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Protects g.consumer dereferences in input/clipboard/IME threads against concurrent disconnect(ctx). */
+static pthread_rwlock_t g_consumer_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* 呈现线程代次：每拉起新一代就 +1，旧代在下一轮检查里自己退出。
  * 现场证据（2026-12-06 18:36，TID 21465 + 21771-21776 连号）：进程里曾有 7 个
@@ -216,6 +219,8 @@ static void start_event_thread_locked(void);
 static void stop_event_thread(void);
 static int start_present_thread_locked(void);
 static void stop_present_thread(void);
+
+static void disconnect_consumer_safe(struct session *s, display_ctx *ctx);
 
 static void *daemon_main(void *arg)
 {
@@ -287,6 +292,7 @@ static void queue_encoder_frame(ANativeWindow *win, ANativeWindowBuffer *anb)
 
 /* 喂 4 帧垃圾进去，逼 C2 把池子建好并稳定下来。这些帧本来就要被丢掉：
  * 编码链没有订阅者时会自己丢输入帧。 */
+__attribute__((unused))
 static void warm_encoder_pool(struct session *s, ANativeWindow *win)
 {
     int fed = 0;
@@ -306,6 +312,7 @@ static void warm_encoder_pool(struct session *s, ANativeWindow *win)
     usleep(300 * 1000);
 }
 
+__attribute__((unused))
 static int collect_encoder_dmabufs(struct session *s, ANativeWindow *win)
 {
     int found = 0;
@@ -410,6 +417,7 @@ static int collect_encoder_dmabufs(struct session *s, ANativeWindow *win)
 }
 
 /* 认槽失败只打一次全表：一次就够定位，重复打会把 logcat 冲掉。 */
+__attribute__((unused))
 static void dump_slot_table(struct session *s, int dequeued_fd, dev_t dev, ino_t ino)
 {
     LOGE("认槽失败全表（%d 个已知，dequeue fd=%d dev=%llu ino=%llu）：",
@@ -421,6 +429,7 @@ static void dump_slot_table(struct session *s, int dequeued_fd, dev_t dev, ino_t
     }
 }
 
+__attribute__((unused))
 static int collect_dmabufs(struct session *s, ANativeWindow *win)
 {
     int target = s->buf_count;
@@ -953,6 +962,7 @@ static int64_t monotonic_ns(void)
  * ========================================================================== */
 
 #define REMOTE_RING_BUFS 4
+#define LOCAL_RING_BUFS  3
 
 static const char *REMOTE_VS =
     "attribute vec2 a_pos;\n"
@@ -1025,8 +1035,10 @@ static int ahb_dup_pixel_fd(AHardwareBuffer *ahb)
 /* 分配远程环：线性、CPU 可见、GPU 可采样/可渲染。 */
 static void remote_ring_destroy(struct session *s);
 
-static int remote_ring_create(struct session *s, uint32_t w, uint32_t h)
+static int remote_ring_create_n(struct session *s, uint32_t w, uint32_t h, int want_bufs)
 {
+    if (want_bufs < 2) want_bufs = 2;
+    if (want_bufs > MAX_COLLECT_BUFS) want_bufs = MAX_COLLECT_BUFS;
     AHardwareBuffer_Desc desc;
     memset(&desc, 0, sizeof desc);
     desc.width = w;
@@ -1042,16 +1054,17 @@ static int remote_ring_create(struct session *s, uint32_t w, uint32_t h)
     if (s->remote_ahb_count > 0 && s->remote_ring_w == w && s->remote_ring_h == h) {
         /* 已经有一份同尺寸的环：直接复用，绝不再分配第二份。
          * 这是"多一个线程就多 65MB CMA"的唯一源头。 */
-        LOGI("远程环复用 %ux%u（%d 块，不再重复分配）", w, h, s->remote_ahb_count);
+        s->buf_count = s->remote_ahb_count;
+        LOGI("AHB 线性环复用 %ux%u（%d 块，不再重复分配）", w, h, s->remote_ahb_count);
         return 0;
     }
     if (s->remote_ahb_count > 0)
         remote_ring_destroy(s);
     s->remote_ahb_count = 0;
-    for (int i = 0; i < REMOTE_RING_BUFS; i++) {
+    for (int i = 0; i < want_bufs; i++) {
         AHardwareBuffer *ahb = NULL;
         if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || !ahb) {
-            LOGE("远程环 AHardwareBuffer_allocate 失败（第 %d 块）", i);
+            LOGE("AHB 环 AHardwareBuffer_allocate 失败（第 %d 块）", i);
             break;
         }
         AHardwareBuffer_Desc got;
@@ -1059,7 +1072,7 @@ static int remote_ring_create(struct session *s, uint32_t w, uint32_t h)
         AHardwareBuffer_describe(ahb, &got);
         int dup_fd = ahb_dup_pixel_fd(ahb);
         if (dup_fd < 0) {
-            LOGE("远程环第 %d 块拿不到 dma-buf fd", i);
+            LOGE("AHB 环第 %d 块拿不到 dma-buf fd", i);
             AHardwareBuffer_release(ahb);
             break;
         }
@@ -1072,17 +1085,23 @@ static int remote_ring_create(struct session *s, uint32_t w, uint32_t h)
         s->infos[i].modifier = 0;
         s->infos[i].offset = 0;
         if (i == 0)
-            LOGI("远程环：%ux%u stride=%u 字节（AHB 线性，CPU 可见）",
+            LOGI("AHB 线性环：%ux%u stride=%u 字节（CPU 可见，无 UBWC 兼容问题）",
                  got.width, got.height, s->infos[i].stride);
         s->remote_ahb_count++;
     }
     if (s->remote_ahb_count < 2) {
-        LOGE("远程环只分配到 %d 块，放弃远程呈现", s->remote_ahb_count);
+        LOGE("AHB 环只分配到 %d 块，放弃呈现", s->remote_ahb_count);
         return -1;
     }
+    s->buf_count = s->remote_ahb_count;
     s->remote_ring_w = w;
     s->remote_ring_h = h;
     return 0;
+}
+
+static int remote_ring_create(struct session *s, uint32_t w, uint32_t h)
+{
+    return remote_ring_create_n(s, w, h, REMOTE_RING_BUFS);
 }
 
 static void remote_ring_destroy(struct session *s)
@@ -1296,7 +1315,9 @@ static int remote_blit(struct session *s, int idx)
          1.f,  1.f, 1.f, 0.f,
     };
     glUseProgram(s->egl_prog);
-    glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
+    int vp_w = (int)s->width;
+    int vp_h = (int)s->height;
+    glViewport(0, 0, (GLsizei)vp_w, (GLsizei)vp_h);
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
     glVertexAttribPointer((GLuint)s->egl_a_pos, 2, GL_FLOAT, GL_FALSE,
@@ -1490,17 +1511,207 @@ static void *remote_present_main(struct session *s, ANativeWindow *win)
 out:
     if (g_present_gen != my_gen)
         LOGI("远程呈现线程退出（第 %lu 代被第 %lu 代取代）", my_gen, g_present_gen);
-    stop_audio_thread();
-    pthread_mutex_lock(&g_lock);
-    if (s->consumer == ctx)
-        s->consumer = NULL;
-    s->connected = 0;
-    pthread_mutex_unlock(&g_lock);
-    if (ctx)
-        disconnect(ctx);
+    disconnect_consumer_safe(s, ctx);
     (void)egl_ok;
     /* 只有当前代才有资格销毁会话级的环；被取代的旧代直接走开，
      * 否则它会把新代正在用的环释放掉（use-after-free）。 */
+    if (g_present_gen == my_gen)
+        remote_ring_destroy(s);
+    return NULL;
+}
+
+/* ============================================================================
+ * 本地呈现（vivo S18 / Android 14+ / 高通通用公共 NDK 路径）：
+ *
+ * 彻底绕开 private ANativeWindowBuffer / anw_hidden.h vtable / BLASTBufferQueue
+ * UBWC 压缩布局差异：使用 100% 公开 NDK API（AHardwareBuffer 线性环 + EGL/GLES2
+ * blit 到 SurfaceView）。既保证高通 QTI gralloc 给出线性非 UBWC dmabuf 给 guest
+ * Mutter/Turnip，又避免私有结构偏移/隐藏符号在 OriginOS 等 ROM 上触发 SIGSEGV 闪退
+ * 或 collect_dmabufs 失败黑屏。
+ * ========================================================================== */
+static int local_blit_surface(struct session *s, ANativeWindow *win, int idx)
+{
+    if (!s->egl_surf || idx < 0 || idx >= s->remote_ahb_count)
+        return -1;
+    if (!eglMakeCurrent(s->egl_dpy, s->egl_surf, s->egl_surf, s->egl_ctx)) {
+        LOGE("local blit makeCurrent 失败: 0x%x", eglGetError());
+        return -1;
+    }
+    void *bits = NULL;
+    if (AHardwareBuffer_lock(s->remote_ahb[idx], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                             -1, NULL, &bits) != 0 || !bits) {
+        LOGE("local AHardwareBuffer_lock 失败 slot=%d", idx);
+        return -1;
+    }
+    const void *upload = bits;
+    const size_t row_bytes = (size_t)s->infos[idx].width * 4u;
+    const size_t stride_bytes = (size_t)s->infos[idx].stride;
+    if (stride_bytes > row_bytes && row_bytes > 0) {
+        static uint8_t *local_pack;
+        static size_t local_pack_size;
+        const size_t need = row_bytes * (size_t)s->infos[idx].height;
+        if (local_pack_size < need) {
+            free(local_pack);
+            local_pack = (uint8_t *)malloc(need);
+            local_pack_size = local_pack ? need : 0;
+        }
+        if (local_pack) {
+            for (uint32_t y = 0; y < s->infos[idx].height; y++)
+                memcpy(local_pack + (size_t)y * row_bytes,
+                       (const uint8_t *)bits + (size_t)y * stride_bytes, row_bytes);
+            upload = local_pack;
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D, s->egl_tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                    (GLsizei)s->infos[idx].width, (GLsizei)s->infos[idx].height,
+                    GL_RGBA, GL_UNSIGNED_BYTE, upload);
+    AHardwareBuffer_unlock(s->remote_ahb[idx], NULL);
+
+    static const GLfloat quad[] = {
+        -1.f, -1.f, 0.f, 1.f,
+         1.f, -1.f, 1.f, 1.f,
+        -1.f,  1.f, 0.f, 0.f,
+         1.f,  1.f, 1.f, 0.f,
+    };
+    int cur_w = ANativeWindow_getWidth(win);
+    int cur_h = ANativeWindow_getHeight(win);
+    if (cur_w <= 0 || cur_h <= 0) {
+        cur_w = (int)s->width;
+        cur_h = (int)s->height;
+    }
+    glUseProgram(s->egl_prog);
+    glViewport(0, 0, (GLsizei)cur_w, (GLsizei)cur_h);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glVertexAttribPointer((GLuint)s->egl_a_pos, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(GLfloat), quad);
+    glVertexAttribPointer((GLuint)s->egl_a_uv, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(GLfloat), quad + 2);
+    glEnableVertexAttribArray((GLuint)s->egl_a_pos);
+    glEnableVertexAttribArray((GLuint)s->egl_a_uv);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (!eglSwapBuffers(s->egl_dpy, s->egl_surf)) {
+        EGLint err = eglGetError();
+        LOGE("local eglSwapBuffers 失败: 0x%x", err);
+        return -1;
+    }
+    return 0;
+}
+
+static void *local_ahb_egl_present_main(struct session *s, ANativeWindow *win)
+{
+    display_ctx *ctx = NULL;
+    const unsigned long my_gen = g_present_gen;
+
+    LOGI("本地呈现（AHB+EGL 公共 NDK 路径）：%ux%u@%u", s->width, s->height, s->refresh);
+    if (remote_ring_create_n(s, s->width, s->height, LOCAL_RING_BUFS) != 0)
+        goto out;
+
+    for (int i = 0; i < 240 && s->running && s->present_running && g_present_gen == my_gen; i++) {
+        if (connect_to_deamon(&ctx, s->socket_path) == 0 && ctx)
+            break;
+        ctx = NULL;
+        usleep(250 * 1000);
+    }
+    if (!ctx) {
+        LOGE("本地呈现连不上 WD daemon: %s", s->socket_path);
+        goto out;
+    }
+    pthread_mutex_lock(&g_lock);
+    s->consumer = ctx;
+    s->connected = 1;
+    start_event_thread_locked();
+    pthread_mutex_unlock(&g_lock);
+
+    if (set_screen_info(ctx, s->width, s->height, PIXEL_FORMAT_ABGR8888,
+                        s->refresh * 1000u) != 0) {
+        LOGE("本地呈现 set_screen_info 失败");
+        goto out;
+    }
+    if (push_dmabufs(ctx, s->fds, s->infos, s->remote_ahb_count) != 0) {
+        LOGE("本地呈现 push_dmabufs 失败");
+        goto out;
+    }
+    LOGI("本地呈现已交付 %d 个线性 dmabuf 给 producer", s->remote_ahb_count);
+
+    s->audio_running = 1;
+    if (pthread_create(&s->audio_thread, NULL, audio_main, s) != 0) {
+        LOGW("audio: 线程起不来");
+    } else {
+        s->audio_thread_up = 1;
+    }
+
+    if (remote_egl_init(s, win) != 0) {
+        LOGE("本地 SurfaceView EGL 初始化失败");
+        goto out;
+    }
+    eglSwapInterval(s->egl_dpy, 1);
+
+    int slot = 0;
+    int have_request = 0;
+    unsigned long long hb_frames = 0, misses = 0, blit_fail = 0;
+    long hb_last = 0;
+    while (s->running && s->present_running && g_present_gen == my_gen) {
+        long hb_now = (long)(monotonic_ns() / 1000000000ULL);
+        if (hb_now != hb_last) {
+            if (hb_last != 0)
+                LOGI("local ahb hb: frames=%llu misses=%llu blit_fail=%llu fallback=%d",
+                     hb_frames, misses, blit_fail, display_is_fallback(ctx));
+            hb_frames = 0;
+            hb_last = hb_now;
+        }
+        int idx = slot % s->remote_ahb_count;
+        if (!have_request) {
+            if (select_dmabuf(ctx, idx) != 0) {
+                usleep(4 * 1000);
+                continue;
+            }
+            if (display_is_fallback(ctx)) {
+                usleep(20 * 1000);
+                continue;
+            }
+            have_request = 1;
+        }
+        int got_frame = 0, got_slot = -1;
+        int fence = refresh_done_ex2(ctx, &got_frame, &got_slot);
+        if (!s->running || !s->present_running || g_present_gen != my_gen) {
+            if (fence >= 0) close(fence);
+            break;
+        }
+        if (!got_frame) {
+            if (fence >= 0) close(fence);
+            misses++;
+            if (display_is_fallback(ctx)) {
+                have_request = 0;
+                usleep(20 * 1000);
+            }
+            continue;
+        }
+        int use = (got_slot >= 0 && got_slot < s->remote_ahb_count) ? got_slot : idx;
+        if (fence >= 0) {
+            struct pollfd pfd = { .fd = fence, .events = POLLIN };
+            (void)poll(&pfd, 1, 500);
+            close(fence);
+        }
+        have_request = 0;
+        if (local_blit_surface(s, win, use) != 0) {
+            blit_fail++;
+            usleep(16 * 1000);
+        } else {
+            s->frames++;
+            hb_frames++;
+            if (s->frames == 1)
+                LOGI("本地首帧已通过 AHB+EGL 上屏 slot=%d (%ux%u)", use, s->width, s->height);
+        }
+        slot = use + 1;
+    }
+
+out:
+    if (g_present_gen != my_gen)
+        LOGI("本地呈现线程退出（第 %lu 代被第 %lu 代取代）", my_gen, g_present_gen);
+    disconnect_consumer_safe(s, ctx);
     if (g_present_gen == my_gen)
         remote_ring_destroy(s);
     return NULL;
@@ -1566,6 +1777,15 @@ static void *present_main_body(void *arg)
      * 自己的线性环 + EGL blit，布局问题从根上不存在。 */
     if (target_kind == TARGET_ENCODER) {
         void *rc = remote_present_main(s, win);
+        ANativeWindow_release(win);
+        return rc;
+    }
+
+    /* 本地：统一走公共 NDK AHardwareBuffer 线性环 + EGL blit 路径，
+     * 避免私有 ANativeWindowBuffer / anw_hidden vtable / 高通 UBWC 在
+     * OriginOS / Android 14+ 上触发闪退或黑屏。 */
+    {
+        void *rc = local_ahb_egl_present_main(s, win);
         ANativeWindow_release(win);
         return rc;
     }
@@ -1929,17 +2149,27 @@ static void *present_main_body(void *arg)
     }
 
 out:
-    /* 先停音频再断开 consumer：audio_main 还在用 consumer 的 audio fd。 */
+    disconnect_consumer_safe(s, ctx);
+    cleanup_dmabufs(s);
+    ANativeWindow_release(win);
+    return NULL;
+}
+
+static void disconnect_consumer_safe(struct session *s, display_ctx *ctx)
+{
+    /* 先停音频与事件线程，再拿写锁摘除 consumer，最后才 free(ctx)，
+     * 彻底杜绝 event_main / input_writer_main / 剪贴板 JNI 线程的 UAF SIGSEGV。 */
     stop_audio_thread();
+    stop_event_thread();
+    pthread_rwlock_wrlock(&g_consumer_rwlock);
     pthread_mutex_lock(&g_lock);
     if (s->consumer == ctx)
         s->consumer = NULL;
     s->connected = 0;
     pthread_mutex_unlock(&g_lock);
-    disconnect(ctx);
-    cleanup_dmabufs(s);
-    ANativeWindow_release(win);
-    return NULL;
+    pthread_rwlock_unlock(&g_consumer_rwlock);
+    if (ctx)
+        disconnect(ctx);
 }
 
 static void stop_present_thread(void)
@@ -2072,7 +2302,9 @@ static void session_teardown(void)
 {
     g.running = 0;
     stop_event_thread();
+    pthread_mutex_lock(&present_ctl_lock);
     stop_present_thread();
+    pthread_mutex_unlock(&present_ctl_lock);
     if (g.daemon) {
         daemon_stop(g.daemon);
         if (g.daemon_thread_up) {
@@ -2135,8 +2367,10 @@ static jboolean start_listening(JNIEnv *env, jstring sock_path, jint width,
     }
 
     if (anw_api_load(&g.anw) != 0) {
-        LOGE("ANativeWindow BufferQueue hidden API 缺失");
-        return JNI_FALSE;
+        LOGW("ANativeWindow BufferQueue hidden API 缺失，本地呈现将使用公共 NDK AHB+EGL 路径");
+        g.anw_ready = 0;
+    } else {
+        g.anw_ready = 1;
     }
 
     char dir[512];
@@ -2216,8 +2450,11 @@ static jboolean attach_surface(JNIEnv *env, jobject surface)
 
     if (g.window == candidate && !remote_was_active) {
         ANativeWindow_release(candidate);
-        if (g.width == (uint32_t)w && g.height == (uint32_t)h) {
-            LOGI("WD Surface 未变化 %dx%d", w, h);
+        int same_orientation = ((g.width >= g.height) == ((uint32_t)w >= (uint32_t)h));
+        if (same_orientation) {
+            /* AHB+EGL 呈现路径每帧自动用当前 ANativeWindow 尺寸设置 glViewport，
+             * 状态栏隐藏 / 挖孔延伸等小幅尺寸变化无需拆毁重建会话。 */
+            LOGI("WD Surface 保持现有会话（%ux%u -> 视口 %dx%d）", g.width, g.height, w, h);
             pthread_mutex_unlock(&g_lock);
             return JNI_TRUE;
         }
@@ -2233,7 +2470,7 @@ static jboolean attach_surface(JNIEnv *env, jobject surface)
         if (size_err != 0) {
             return JNI_FALSE;
         }
-        LOGI("WD Surface 尺寸更新并重建 BufferQueue 环 %dx%d", w, h);
+        LOGI("WD Surface 方向变化并重建环 %dx%d", w, h);
         return JNI_TRUE;
     }
 
@@ -2400,16 +2637,23 @@ Java_com_doro_terminal_shell_wd_WdBridge_nativePresentDiag(JNIEnv *env, jclass c
     (void)clazz;
     char out[4096];
     int off = 0;
-    display_ctx *cc = NULL;
+    int consumer_up = 0;
+    int consumer_fb = -1;
+    pthread_rwlock_rdlock(&g_consumer_rwlock);
     pthread_mutex_lock(&g_lock);
-    cc = g.consumer;
+    display_ctx *cc = g.consumer;
     pthread_mutex_unlock(&g_lock);
+    if (cc) {
+        consumer_up = 1;
+        consumer_fb = display_is_fallback(cc);
+    }
+    pthread_rwlock_unlock(&g_consumer_rwlock);
     off += snprintf(out + off, sizeof(out) - off,
                     "alive=%d spawned=%d gen=%lu up=%d | "
                     "input{sent=%u fail=%u noconsumer=%u fallback=%u q=%d consumer=%d fb=%d} | ",
                     g_present_alive, g_present_spawned, g_present_gen, g.present_thread_up,
                     g_inq_sent, g_inq_failed, g_inq_noconsumer, g_inq_fallback,
-                    g_inq_count, cc ? 1 : 0, cc ? display_is_fallback(cc) : -1);
+                    g_inq_count, consumer_up, consumer_fb);
 
     DIR *d = opendir("/proc/self/task");
     if (d) {
@@ -2493,7 +2737,9 @@ Java_com_doro_terminal_shell_wd_WdBridge_nativeDetach(JNIEnv *env, jclass clazz)
 {
     (void)env;
     (void)clazz;
+    pthread_mutex_lock(&present_ctl_lock);
     stop_present_thread();
+    pthread_mutex_unlock(&present_ctl_lock);
     pthread_mutex_lock(&g_lock);
     if (g.window) {
         ANativeWindow_release(g.window);
@@ -2615,21 +2861,25 @@ static void *input_writer_main(void *arg)
         g_inq_count--;
         pthread_mutex_unlock(&g_inq_lock);
 
+        pthread_rwlock_rdlock(&g_consumer_rwlock);
         display_ctx *ctx;
         pthread_mutex_lock(&g_lock);
         ctx = g.consumer;
         int running = g.running;
         pthread_mutex_unlock(&g_lock);
         if (!ctx || !running) {
+            pthread_rwlock_unlock(&g_consumer_rwlock);
             g_inq_noconsumer++;
             continue;
         }
         if (display_is_fallback(ctx)) {
+            pthread_rwlock_unlock(&g_consumer_rwlock);
             g_inq_fallback++;
             continue;
         }
 
         int rc = push_input_event(ctx, &ev);
+        pthread_rwlock_unlock(&g_consumer_rwlock);
         g_inq_sent++;
         if (rc < 0) {
             if ((g_inq_failed++ % 120) == 0)
@@ -2811,7 +3061,7 @@ Java_com_doro_terminal_shell_wd_WdBridge_nativeSendClipboard(JNIEnv *env, jclass
                                                             jbyteArray data)
 {
     (void)clazz;
-    if (!g.consumer || !data)
+    if (!data)
         return -1;
 
     jsize len = (*env)->GetArrayLength(env, data);
@@ -2827,7 +3077,11 @@ Java_com_doro_terminal_shell_wd_WdBridge_nativeSendClipboard(JNIEnv *env, jclass
         .type = INPUT_TYPE_CLIPBOARD,
         .clipboard = { .size = (uint32_t) len },
     };
-    int r = push_input_event_with_length(g.consumer, &ev, buf, (size_t) len);
+    int r = -1;
+    pthread_rwlock_rdlock(&g_consumer_rwlock);
+    if (g.consumer)
+        r = push_input_event_with_length(g.consumer, &ev, buf, (size_t) len);
+    pthread_rwlock_unlock(&g_consumer_rwlock);
     free(buf);
     LOGI("剪贴板：安卓 → 桌面 %d 字节 ret=%d", (int) len, r);
     return r == 0 ? 0 : -1;
@@ -2848,7 +3102,7 @@ Java_com_doro_terminal_shell_wd_WdBridge_nativeTextInput(JNIEnv *env, jclass cla
                                                          jbyteArray data)
 {
     (void)clazz;
-    if (!g.consumer || !data)
+    if (!data)
         return -1;
 
     jsize len = (*env)->GetArrayLength(env, data);
@@ -2864,7 +3118,11 @@ Java_com_doro_terminal_shell_wd_WdBridge_nativeTextInput(JNIEnv *env, jclass cla
         .type = INPUT_TYPE_TEXT_INPUT,
         .text_input = { .size = (uint32_t) len },
     };
-    int r = push_input_event_with_length(g.consumer, &ev, buf, (size_t) len);
+    int r = -1;
+    pthread_rwlock_rdlock(&g_consumer_rwlock);
+    if (g.consumer)
+        r = push_input_event_with_length(g.consumer, &ev, buf, (size_t) len);
+    pthread_rwlock_unlock(&g_consumer_rwlock);
     free(buf);
     return r == 0 ? 0 : -1;
 }

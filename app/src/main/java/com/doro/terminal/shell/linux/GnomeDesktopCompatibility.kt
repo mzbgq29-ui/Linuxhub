@@ -161,6 +161,7 @@ internal object GnomeDesktopCompatibility {
         val target = "exec /usr/bin/gnome-shell --x11 --replace --mode=$SHELL_MODE"
         check(script.contains(target)) { "WD 会话脚本里找不到 X11 启动点，拒绝启动" }
         return script
+            .replace("ZINK_DESCRIPTORS TU_DEBUG;", "ZINK_DESCRIPTORS;")
             .replace(
                 target,
                 DESKTOP_FREEZE + "unset DISPLAY; " +

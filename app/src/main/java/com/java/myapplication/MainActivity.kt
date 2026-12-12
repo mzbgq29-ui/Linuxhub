@@ -219,20 +219,28 @@ class MainActivity : ComponentActivity() {
         // FLAG_REQUEST_FILTER_KEY_EVENTS 不会开启。状态变化后必须重新评估过滤位。
         com.doro.terminal.shell.wd.KeyInterceptor.recheck()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val builder = PictureInPictureParams.Builder().setAspectRatio(currentPictureInPictureRatio())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder
-                    .setAutoEnterEnabled(visible && allowPip)
-                    .setSeamlessResizeEnabled(true)
+            runCatching {
+                val builder = PictureInPictureParams.Builder().setAspectRatio(currentPictureInPictureRatio())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder
+                        .setAutoEnterEnabled(visible && allowPip)
+                        .setSeamlessResizeEnabled(true)
+                }
+                setPictureInPictureParams(builder.build())
+            }.onFailure {
+                Log.w("LinuxHubPiP", "setPictureInPictureParams skipped: ${it.message}")
             }
-            setPictureInPictureParams(builder.build())
         }
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (desktopVisible && pipEnabled && Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S) {
-            enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(currentPictureInPictureRatio()).build())
+            runCatching {
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder().setAspectRatio(currentPictureInPictureRatio()).build()
+                )
+            }
         }
     }
 
@@ -245,8 +253,12 @@ class MainActivity : ComponentActivity() {
         }
         val longSide = maxOf(width, height).coerceAtLeast(1)
         val shortSide = minOf(width, height).coerceAtLeast(1)
-        val divisor = gcd(longSide, shortSide)
-        return Rational(longSide / divisor, shortSide / divisor)
+        // Android throws IllegalArgumentException if PiP aspect ratio exceeds 2.39:1
+        // (common on 20:9+ displays such as vivo S18 2800x1260 when system insets narrow the short side).
+        val ratio = (longSide.toDouble() / shortSide.toDouble()).coerceIn(0.42, 2.38)
+        val scaledNum = (ratio * 100.0).toInt().coerceIn(42, 238)
+        val divisor = gcd(scaledNum, 100)
+        return Rational(scaledNum / divisor, 100 / divisor)
     }
 
     private tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)

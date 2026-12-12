@@ -231,6 +231,11 @@ object LinuxHubDesktopSession {
             physicalHeight = size.y
         }
         check(physicalWidth > 0 && physicalHeight > 0) { "无法读取设备桌面尺寸" }
-        return physicalWidth to physicalHeight
+        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+        return when (prefs.getString("forceOrientation", "landscape")) {
+            "landscape" -> maxOf(physicalWidth, physicalHeight) to minOf(physicalWidth, physicalHeight)
+            "portrait" -> minOf(physicalWidth, physicalHeight) to maxOf(physicalWidth, physicalHeight)
+            else -> physicalWidth to physicalHeight
+        }
     }
 }

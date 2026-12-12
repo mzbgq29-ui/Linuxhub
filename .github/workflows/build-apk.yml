@@ -132,6 +132,11 @@ jobs:
 
           基于上游 [xishanp/Linuxhub](https://github.com/xishanp/Linuxhub) 构建，针对 **vivo S18（V2323A / 第三代骁龙 7 SM7550-AB / Adreno 720 / 2800×1260 120Hz / OriginOS）** 做了专项适配：
 
+          - **修复 vivo S18 显示画面闪退 / 黑屏（WD 呈现链重构）**：
+            - 本地 SurfaceView 改用 100% 公共 NDK 的 `AHardwareBuffer` 线性环（`CPU_READ_OFTEN | CPU_WRITE_OFTEN`，强制非 UBWC 线性布局）+ EGL/GLES2 上屏，彻底绕开私有 `anw_hidden.h` vtable / `ANativeWindowBuffer` 偏移与高通 UBWC 压缩布局不兼容导致的闪退和黑屏；
+            - 修复 `wd_bridge.c` 中 `event_main` / 输入线程 / 剪贴板 JNI 线程与 `disconnect(ctx)` 并发导致的原生 Use-After-Free `SIGSEGV` 闪退，并为 `nativeDetach` / `session_teardown` 补齐 `present_ctl_lock` 串行锁；
+            - 修复 20:9 宽屏（`2800×1260`）在 Android 14+ 上触发 PiP 宽高比超限（`>2.39`）抛出 `IllegalArgumentException` 闪退，以及 Android 14+ 前台服务 `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` 声明；
+            - 修复进入桌面时竖屏→横屏旋转竞态（等待旋转落地再首次 attach，且把 native attach/detach 移出主线程，避免首帧期杀掉重拉 GNOME）。
           - **高通 SM7550 / Adreno 720 识别增强**：补充 `ro.board.platform`（`crow`）、`qcom`、`sm7550` 识别，修复部分 OriginOS 策略下无法读取 `/sys/class/kgsl/kgsl-3d0/gpu_model` 时的机型回退（自动识别为 `Adreno720`）。
           - **Adreno 720 (FD720) Turnip 稳定性补丁**：在芯片补丁表中为 `Adreno720` / `FD720` 默认写入 `!TU_DEBUG=sysmem`，避免 Zink → Turnip 在 Adreno 720 上因 GMEM 平铺路径导致的闪屏、花块与崩溃（仍可通过 `/etc/husk/gpu-env.extra` 覆盖）。
           - **修复高通交互式终端回退软渲染**：在 `/etc/profile.d/doro-gpu.sh` 中补齐 `zink|kgsl` 分支，终端直接启动图形程序同样继承 Adreno 硬件加速。
